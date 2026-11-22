@@ -1,14 +1,66 @@
-import os, uuid
+import logging
+import asyncio
+import hashlib
+import json
+import os
+import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from google import genai
-from .database import connect, init_db
-from .schemas import ChatRequest, AppointmentCreate
+from fastapi.responses import StreamingResponse
+from .database import connect, init_db, record_activity
+from .schemas import AppointmentCreate, ChatRequest, ChatResponse
+from .rag.ingestion import ingest_directory, ingest_pdf
+from .rag.monitor import scan_and_ingest, watch_directory
+from .rag.retriever import retrieve
+from .rag.vector_store import delete_document as delete_document_chunks
+from .agents.graph import run_agent
+
+logger = logging.getLogger(__name__)
 
 load_dotenv(Path(__file__).resolve().parents[1] / '.env')
-app = FastAPI(title='AnimalCare AI API', version='1.0.0')
+KNOWLEDGE_BASE_DIR = Path(__file__).resolve().parents[1] / 'knowledge_base' / 'pet_care'
+MAX_PDF_SIZE = 10 * 1024 * 1024
+ADMIN_TOKEN = os.getenv('ADMIN_TOKEN', '').strip()
+watch_task: asyncio.Task | None = None
+session_messages: dict[str, list[str]] = {}
+
+
+def session_prompt(body: ChatRequest) -> str:
+    """Keep a small, isolated conversation context for demo multi-turn flows."""
+    if not body.session_id:
+        return body.message
+    history = session_messages.setdefault(body.session_id, [])
+    history.append(body.message)
+    del history[:-4]
+    return "\n".join(history)
+
+
+def require_admin(token: str | None) -> None:
+    # Demo mode is intentionally open when ADMIN_TOKEN is blank.
+    # If a token is configured, the frontend must send the same value in X-Admin-Token.
+    if ADMIN_TOKEN and token != ADMIN_TOKEN:
+        logger.warning('Admin API request rejected: missing or invalid X-Admin-Token')
+        raise HTTPException(
+            status_code=403,
+            detail='Administrator authorization is required. Check ADMIN_TOKEN and the browser admin token.'
+        )
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    global watch_task
+    await scan_and_ingest(KNOWLEDGE_BASE_DIR)
+    watch_task = asyncio.create_task(watch_directory(KNOWLEDGE_BASE_DIR))
+    yield
+    if watch_task:
+        watch_task.cancel()
+        await asyncio.gather(watch_task, return_exceptions=True)
+
+
+app = FastAPI(title='AnimalCare AI API', version='1.0.0', lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=['http://localhost:4200'],
                    allow_credentials=True, allow_methods=['*'], allow_headers=['*'])
 init_db()
@@ -17,22 +69,189 @@ init_db()
 def health():
     return {'status': 'ok'}
 
-@app.post('/api/chat')
-def chat(body: ChatRequest):
-    key = os.getenv('GEMINI_API_KEY')
-    if not key:
-        return {'reply': 'Add GEMINI_API_KEY to backend/.env to enable AI answers. I can help with general cat and dog care information. For urgent symptoms, contact a veterinarian.'}
+@app.post('/api/documents/upload')
+async def upload_document(file: UploadFile = File(...), x_admin_token: str | None = Header(default=None)):
+    require_admin(x_admin_token)
+    filename = Path(file.filename or '').name
+    if not filename or filename.lower() != (file.filename or '').lower() or not filename.lower().endswith('.pdf'):
+        raise HTTPException(status_code=400, detail='Only PDF files with a simple filename are accepted.')
+    if file.content_type not in ('application/pdf', 'application/octet-stream'):
+        raise HTTPException(status_code=400, detail='The uploaded file must be a PDF.')
+
+    content = await file.read(MAX_PDF_SIZE + 1)
+    if not content:
+        raise HTTPException(status_code=400, detail='The uploaded PDF is empty.')
+    if len(content) > MAX_PDF_SIZE:
+        raise HTTPException(status_code=413, detail='PDF exceeds the 10 MB size limit.')
+
+    KNOWLEDGE_BASE_DIR.mkdir(parents=True, exist_ok=True)
+    destination = KNOWLEDGE_BASE_DIR / filename
+    if destination.exists():
+        raise HTTPException(status_code=409, detail='A document with this filename already exists.')
+    if not content.startswith(b'%PDF-'):
+        raise HTTPException(status_code=400, detail='The uploaded file is not a valid PDF.')
+    content_hash = hashlib.sha256(content).hexdigest()
+    with connect() as conn:
+        duplicate = conn.execute("SELECT filename FROM knowledge_documents WHERE document_hash=? AND status != 'deleted'", (content_hash,)).fetchone()
+    if duplicate:
+        raise HTTPException(status_code=409, detail=f"This PDF is already indexed as {duplicate['filename']}.")
+
     try:
-        client = genai.Client(api_key=key)
-        prompt = ('You are AnimalCare AI for cats and dogs. Give concise, safe educational pet-care '
-                  'information. Never diagnose, prescribe medicines or doses. For breathing difficulty, '
-                  'collapse, seizures, poisoning or severe pain, advise immediate veterinary care. User: '
-                  + body.message)
-        result = client.models.generate_content(
-            model=os.getenv('GEMINI_MODEL', 'gemini-2.5-flash'), contents=prompt)
-        return {'reply': result.text or 'Please try asking in another way.'}
+        with destination.open('xb') as output:
+            output.write(content)
+        record_activity('uploaded', 'PDF uploaded', filename)
+        chunks = ingest_pdf(destination)
+        with connect() as conn:
+            record = conn.execute("SELECT status, chunk_count, error FROM knowledge_documents WHERE filename=?", (filename,)).fetchone()
+        status = record['status'] if record else ('indexed' if chunks else 'no_text')
+        if status == 'failed':
+            raise HTTPException(status_code=422, detail='The PDF could not be indexed.')
+        return {'filename': filename, 'chunks': record['chunk_count'] if record else chunks, 'status': status}
+    except HTTPException:
+        raise
     except Exception:
+        logger.exception('Document ingestion failed for %s', filename)
+        destination.unlink(missing_ok=True)
+        raise HTTPException(status_code=500, detail='Document ingestion failed.')
+
+@app.get('/api/documents')
+def documents(x_admin_token: str | None = Header(default=None)):
+    require_admin(x_admin_token)
+    with connect() as conn:
+        rows = conn.execute("SELECT document_id, filename, category, file_size, status, chunk_count, uploaded_at, last_indexed_at, error FROM knowledge_documents WHERE status != 'deleted' ORDER BY filename COLLATE NOCASE").fetchall()
+    return [dict(row) for row in rows]
+
+
+@app.get('/api/documents/stats')
+def document_stats(x_admin_token: str | None = Header(default=None)):
+    require_admin(x_admin_token)
+    items = documents(x_admin_token)
+    return {
+        'total_documents': len(items),
+        'indexed_documents': sum(item['status'] == 'indexed' for item in items),
+        'processing_documents': sum(item['status'] == 'processing' for item in items),
+        'failed_documents': sum(item['status'] == 'failed' for item in items),
+        'total_chunks': sum(item['chunk_count'] or 0 for item in items),
+        'documents': items,
+    }
+
+
+@app.post('/api/documents/ingest-folder')
+def ingest_folder(x_admin_token: str | None = Header(default=None)):
+    require_admin(x_admin_token)
+    return {'results': ingest_directory(KNOWLEDGE_BASE_DIR)}
+
+
+def resolve_document(document_id: str):
+    with connect() as conn:
+        row = conn.execute("SELECT * FROM knowledge_documents WHERE document_id=? OR filename=?", (document_id, document_id)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail='Document not found.')
+    safe_name = Path(row['filename']).name
+    if safe_name != row['filename'] or not safe_name.lower().endswith('.pdf'):
+        raise HTTPException(status_code=400, detail='Invalid document name.')
+    return row, safe_name, KNOWLEDGE_BASE_DIR / safe_name
+
+
+@app.post('/api/documents/{document_id}/reindex')
+def reindex_document(document_id: str, x_admin_token: str | None = Header(default=None)):
+    require_admin(x_admin_token)
+    row, safe_name, path = resolve_document(document_id)
+    if not path.exists():
+        raise HTTPException(status_code=404, detail='Document not found.')
+    chunks = ingest_pdf(path)
+    with connect() as conn:
+        row = conn.execute("SELECT status, error FROM knowledge_documents WHERE filename=?", (safe_name,)).fetchone()
+    return {'filename': safe_name, 'chunks': chunks, 'status': row['status'], 'error': row['error']}
+
+
+@app.post('/api/documents/{document_id}/retry')
+def retry_document(document_id: str, x_admin_token: str | None = Header(default=None)):
+    return reindex_document(document_id, x_admin_token)
+
+
+@app.get('/api/documents/{document_id}/status')
+def document_status(document_id: str, x_admin_token: str | None = Header(default=None)):
+    require_admin(x_admin_token)
+    row, _, _ = resolve_document(document_id)
+    return dict(row)
+
+
+@app.delete('/api/documents/{document_id}')
+def delete_document_endpoint(document_id: str, x_admin_token: str | None = Header(default=None)):
+    require_admin(x_admin_token)
+    row, safe_name, path = resolve_document(document_id)
+    if not path.exists():
+        raise HTTPException(status_code=404, detail='Document not found.')
+    path.unlink()
+    delete_document_chunks(safe_name)
+    with connect() as conn:
+        conn.execute("UPDATE knowledge_documents SET status='deleted', chunk_count=0 WHERE filename=?", (safe_name,))
+    record_activity('deleted', 'PDF deleted', safe_name)
+    return {'filename': safe_name, 'status': 'deleted'}
+
+
+@app.get('/api/admin/activity')
+def admin_activity(limit: int = 30, x_admin_token: str | None = Header(default=None)):
+    require_admin(x_admin_token)
+    with connect() as conn:
+        rows = conn.execute("SELECT event_type, message, filename, created_at FROM activity_events ORDER BY id DESC LIMIT ?", (max(1, min(limit, 100)),)).fetchall()
+    return {'demo_mode': not bool(ADMIN_TOKEN), 'events': [dict(row) for row in rows]}
+
+@app.post('/api/retrieve')
+def retrieve_documents(body: ChatRequest):
+    return {'question': body.message, 'results': retrieve(body.message)}
+
+@app.post('/api/chat', response_model=ChatResponse)
+def chat(body: ChatRequest):
+    try:
+        state = run_agent(body.message, body.session_id)
+        answer = state.get('answer', 'Please try asking in another way.')
+        activity = [{'type': 'status', 'message': item} for item in state.get('activity', [])]
+        return {
+            'answer': answer,
+            'reply': answer,
+            'sources': state.get('sources', []),
+            'used_rag': state.get('used_rag', False),
+            'intent': state.get('intent', 'general'),
+            'action_status': state.get('action_status', 'none'),
+            'activity': activity,
+            'tools_used': ['search_pet_knowledge'] if state.get('used_rag') else [],
+        }
+    except Exception:
+        logger.exception('Agent workflow failed')
         raise HTTPException(status_code=502, detail='AI service temporarily unavailable.')
+
+
+@app.post('/api/chat/stream')
+async def chat_stream(body: ChatRequest):
+    async def events():
+        def event(event_type: str, **payload: object) -> str:
+            return f"data: {json.dumps({'type': event_type, **payload})}\n\n"
+
+        yield event('status', message='Understanding your question')
+        try:
+            state = await asyncio.to_thread(run_agent, body.message, body.session_id)
+            activity = state.get('activity', [])
+            for item in activity:
+                yield event('status', message=item)
+            if state.get('used_rag'):
+                yield event('tool_started', tool='search_pet_knowledge')
+                for source in state.get('sources', []):
+                    yield event('source_found', filename=source['filename'], page=source['page_number'])
+                yield event('tool_completed', tool='search_pet_knowledge')
+            answer = state.get('answer', 'Please try asking in another way.')
+            yield event('answer', answer=answer, sources=state.get('sources', []),
+                        used_rag=state.get('used_rag', False), intent=state.get('intent', 'general'),
+                        action_status=state.get('action_status', 'none'))
+            yield event('done')
+        except asyncio.CancelledError:
+            logger.info('Chat stream cancelled by client')
+        except Exception:
+            logger.exception('Streaming agent workflow failed')
+            yield event('error', message='AI service temporarily unavailable.')
+
+    return StreamingResponse(events(), media_type='text/event-stream', headers={'Cache-Control': 'no-cache'})
 
 @app.post('/api/appointments')
 def create_appointment(body: AppointmentCreate):
@@ -48,13 +267,15 @@ def create_appointment(body: AppointmentCreate):
     return {'booking_id': booking_id, 'message': 'Demo appointment saved.'}
 
 @app.get('/api/appointments')
-def list_appointments():
+def list_appointments(x_admin_token: str | None = Header(default=None)):
+    require_admin(x_admin_token)
     with connect() as conn:
         rows = conn.execute('SELECT * FROM appointments ORDER BY id DESC').fetchall()
     return [dict(row) for row in rows]
 
 @app.put('/api/appointments/{booking_id}/cancel')
-def cancel_appointment(booking_id: str):
+def cancel_appointment(booking_id: str, x_admin_token: str | None = Header(default=None)):
+    require_admin(x_admin_token)
     with connect() as conn:
         cur = conn.execute("UPDATE appointments SET status='Cancelled' WHERE booking_id=? AND status='Booked'", (booking_id,))
     if cur.rowcount == 0:

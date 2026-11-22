@@ -25,3 +25,54 @@ Open http://localhost:4200
 
 Appointments are stored in backend/animalcare.db (SQLite). This is a demo and does not
 check a real clinic calendar. Pet-care information is educational, not diagnosis or treatment.
+
+## RAG knowledge base
+
+The backend uses the local `sentence-transformers/all-MiniLM-L6-v2` model and a persistent
+ChromaDB collection. PDF files are stored in `backend/knowledge_base/pet_care/`; the vector
+database is stored in `backend/vector_store/` and is not served as a public directory.
+
+After installing the backend requirements and starting FastAPI, use Swagger at
+http://127.0.0.1:8000/docs:
+
+1. Use `POST /api/documents/upload`, choose a PDF, and execute. Files are limited to 10 MB,
+   must have a PDF extension/signature, and an existing filename is rejected instead of
+   being overwritten.
+2. Use `GET /api/documents` to see ingested filenames, chunk counts, and page numbers.
+3. Use `GET /api/documents/stats` for document/chunk totals, status, file size, and errors.
+4. Use `POST /api/documents/ingest-folder` to manually rescan the folder when needed.
+5. Use `POST /api/documents/{filename}/retry` or `DELETE /api/documents/{filename}` for management.
+6. Use `POST /api/retrieve` with this request body to verify retrieval:
+
+```json
+{
+  "message": "What are common signs of dehydration in a dog?"
+}
+```
+
+The response contains up to four matching chunks with `source_filename` and `page_number`.
+The first ingestion downloads the embedding model, so it can take longer than later requests;
+the model is cached and reused within the backend process.
+
+FastAPI performs a startup scan and watches `backend/knowledge_base/pet_care/` while running.
+New, modified, and deleted PDFs are reflected in the registry and persistent Chroma collection.
+The Angular **Pet Care Knowledge Base (demo admin)** panel uploads and manages PDFs through the
+same APIs. Set `ADMIN_TOKEN` in `backend/.env` to require the `X-Admin-Token` header on
+mutating document and activity endpoints. If it is empty, the dashboard explicitly runs in
+demo-only mode.
+
+The top-right **Admin Portal** switch opens the dashboard. It uses the same Angular application
+and existing theme; the user chatbot and appointment portal remain unchanged.
+
+## Agentic chat workflow
+
+`POST /api/chat` is the frontend entry point. LangGraph classifies each message and routes it
+to one of three branches: the local RAG retriever for pet-care knowledge, safe SQLite-backed
+appointment tools for appointment requests, or Gemini for general conversation. Appointment
+booking and cancellation require explicit confirmation. Because authentication is not yet
+implemented, appointment history is not exposed; the workflow labels appointment operations
+as demo-calendar actions.
+
+`POST /api/chat/stream` provides SSE events for status, retrieval sources, the final answer,
+errors, and completion. The Angular chat consumes this stream and displays user-facing activity
+without exposing hidden model reasoning.
