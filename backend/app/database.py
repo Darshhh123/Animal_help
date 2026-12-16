@@ -43,6 +43,26 @@ def init_db():
             filename TEXT,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )''')
+        conn.execute('''CREATE TABLE IF NOT EXISTS doctors (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            full_name TEXT NOT NULL,
+            email TEXT NOT NULL UNIQUE,
+            phone TEXT NOT NULL DEFAULT '',
+            password_hash TEXT NOT NULL,
+            specialty TEXT NOT NULL,
+            clinic_name TEXT NOT NULL,
+            open_time TEXT NOT NULL,
+            close_time TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )''')
+        conn.execute('''CREATE TABLE IF NOT EXISTS doctor_sessions (
+            token TEXT PRIMARY KEY,
+            doctor_id INTEGER NOT NULL,
+            expires_at TEXT NOT NULL,
+            FOREIGN KEY (doctor_id) REFERENCES doctors(id)
+        )''')
+    from .doctors import seed_default_doctor
+    seed_default_doctor()
 
 
 def record_activity(event_type: str, message: str, filename: str | None = None) -> None:

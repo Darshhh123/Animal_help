@@ -37,16 +37,22 @@ def build_graph():
 
 agent_graph = build_graph()
 _session_bookings: dict[str, dict[str, str]] = {}
+_session_history: dict[str, list[str]] = {}
 
 
 def run_agent(message: str, session_id: str | None = None) -> AgentState:
     prior_booking = deepcopy(_session_bookings.get(session_id or ""))
+    history = list(_session_history.get(session_id or "", []))[-6:]
     state = agent_graph.invoke({
         "user_message": message,
         "session_id": session_id,
+        "history": history,
         "booking": prior_booking or {},
     })
     if session_id:
+        turns = _session_history.setdefault(session_id, [])
+        turns.append(message)
+        del turns[:-6]
         if state.get("clear_booking"):
             _session_bookings.pop(session_id, None)
         elif state.get("booking"):

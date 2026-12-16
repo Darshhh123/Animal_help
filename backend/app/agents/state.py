@@ -6,6 +6,7 @@ from typing import Any, TypedDict
 class AgentState(TypedDict, total=False):
     user_message: str
     session_id: str | None
+    history: list[str]
     intent: str
     booking: dict[str, str]
     clear_booking: bool

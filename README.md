@@ -56,22 +56,23 @@ the model is cached and reused within the backend process.
 
 FastAPI performs a startup scan and watches `backend/knowledge_base/pet_care/` while running.
 New, modified, and deleted PDFs are reflected in the registry and persistent Chroma collection.
-The Angular **Pet Care Knowledge Base (demo admin)** panel uploads and manages PDFs through the
-same APIs. Set `ADMIN_TOKEN` in `backend/.env` to require the `X-Admin-Token` header on
-mutating document and activity endpoints. If it is empty, the dashboard explicitly runs in
-demo-only mode.
+The Angular **Pet Care Knowledge Base** panel uploads and manages PDFs through the same APIs.
+Those routes, the appointment list, and cancellation require a signed-in doctor. Clinic opening
+and closing times are columns on the doctor row in SQLite. Change them from **Doctor Portal →
+Settings**. They are not environment variables.
 
-The top-right **Admin Portal** switch opens the dashboard. It uses the same Angular application
-and existing theme; the user chatbot and appointment portal remain unchanged.
+The top-right **Doctor Portal** switch opens a login screen. The seeded doctor is
+`doctor@animalcare.local` / `AnimalCare1` (Dr. Anika Sharma, AnimalCare Clinic, 09:00–17:00).
+Change the password and hours after signing in. The user chatbot stays available without that login.
 
 ## Agentic chat workflow
 
 `POST /api/chat` is the frontend entry point. LangGraph classifies each message and routes it
 to one of three branches: the local RAG retriever for pet-care knowledge, safe SQLite-backed
 appointment tools for appointment requests, or Gemini for general conversation. Appointment
-booking and cancellation require explicit confirmation. Because authentication is not yet
-implemented, appointment history is not exposed; the workflow labels appointment operations
-as demo-calendar actions.
+booking and cancellation require explicit confirmation. Chat uses the doctor's saved clinic
+hours when it checks a slot. Pet owners do not see the full appointment list; that list is in
+the Doctor Portal.
 
 `POST /api/chat/stream` provides SSE events for status, retrieval sources, the final answer,
 errors, and completion. The Angular chat consumes this stream and displays user-facing activity

@@ -2,51 +2,38 @@ import logging
 import asyncio
 import hashlib
 import json
-import os
-import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, Header, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from .database import connect, init_db, record_activity
-from .schemas import AppointmentCreate, ChatRequest, ChatResponse
+from .doctors import authenticate, delete_session, doctor_from_token, update_doctor
+from .schemas import AppointmentCreate, ChatRequest, ChatResponse, DoctorLogin, DoctorProfileUpdate
 from .rag.ingestion import ingest_directory, ingest_pdf
 from .rag.monitor import scan_and_ingest, watch_directory
 from .rag.retriever import retrieve
 from .rag.vector_store import delete_document as delete_document_chunks
 from .agents.graph import run_agent
+from .tools.appointment_tools import book_appointment
 
 logger = logging.getLogger(__name__)
 
 load_dotenv(Path(__file__).resolve().parents[1] / '.env')
 KNOWLEDGE_BASE_DIR = Path(__file__).resolve().parents[1] / 'knowledge_base' / 'pet_care'
 MAX_PDF_SIZE = 10 * 1024 * 1024
-ADMIN_TOKEN = os.getenv('ADMIN_TOKEN', '').strip()
 watch_task: asyncio.Task | None = None
-session_messages: dict[str, list[str]] = {}
 
 
-def session_prompt(body: ChatRequest) -> str:
-    """Keep a small, isolated conversation context for demo multi-turn flows."""
-    if not body.session_id:
-        return body.message
-    history = session_messages.setdefault(body.session_id, [])
-    history.append(body.message)
-    del history[:-4]
-    return "\n".join(history)
-
-
-def require_admin(token: str | None) -> None:
-    # Demo mode is intentionally open when ADMIN_TOKEN is blank.
-    # If a token is configured, the frontend must send the same value in X-Admin-Token.
-    if ADMIN_TOKEN and token != ADMIN_TOKEN:
-        logger.warning('Admin API request rejected: missing or invalid X-Admin-Token')
-        raise HTTPException(
-            status_code=403,
-            detail='Administrator authorization is required. Check ADMIN_TOKEN and the browser admin token.'
-        )
+def require_doctor(authorization: str | None = Header(default=None)) -> dict:
+    token = ""
+    if authorization and authorization.lower().startswith("bearer "):
+        token = authorization[7:].strip()
+    doctor = doctor_from_token(token) if token else None
+    if not doctor:
+        raise HTTPException(status_code=401, detail="Doctor sign-in is required.")
+    return doctor
 
 
 @asynccontextmanager
@@ -69,9 +56,43 @@ init_db()
 def health():
     return {'status': 'ok'}
 
+
+@app.post('/api/doctor/login')
+def doctor_login(body: DoctorLogin):
+    result = authenticate(body.email, body.password)
+    if not result:
+        raise HTTPException(status_code=401, detail='Email or password is incorrect.')
+    doctor, token = result
+    return {'token': token, 'doctor': doctor}
+
+
+@app.get('/api/doctor/me')
+def doctor_me(doctor: dict = Depends(require_doctor)):
+    return doctor
+
+
+@app.put('/api/doctor/me')
+def doctor_update(body: DoctorProfileUpdate, doctor: dict = Depends(require_doctor)):
+    new_password = (body.new_password or '').strip() or None
+    if new_password and len(new_password) < 8:
+        raise HTTPException(status_code=400, detail='A new password must be at least 8 characters.')
+    try:
+        updated = update_doctor(doctor['id'], body.model_dump(), new_password)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    record_activity('updated', 'Doctor profile updated', updated['full_name'])
+    return updated
+
+
+@app.delete('/api/doctor/session')
+def doctor_logout(authorization: str | None = Header(default=None), doctor: dict = Depends(require_doctor)):
+    if authorization and authorization.lower().startswith('bearer '):
+        delete_session(authorization[7:].strip())
+    return {'signed_out': True, 'doctor': doctor['full_name']}
+
+
 @app.post('/api/documents/upload')
-async def upload_document(file: UploadFile = File(...), x_admin_token: str | None = Header(default=None)):
-    require_admin(x_admin_token)
+async def upload_document(file: UploadFile = File(...), _: dict = Depends(require_doctor)):
     filename = Path(file.filename or '').name
     if not filename or filename.lower() != (file.filename or '').lower() or not filename.lower().endswith('.pdf'):
         raise HTTPException(status_code=400, detail='Only PDF files with a simple filename are accepted.')
@@ -114,18 +135,20 @@ async def upload_document(file: UploadFile = File(...), x_admin_token: str | Non
         destination.unlink(missing_ok=True)
         raise HTTPException(status_code=500, detail='Document ingestion failed.')
 
-@app.get('/api/documents')
-def documents(x_admin_token: str | None = Header(default=None)):
-    require_admin(x_admin_token)
+def list_documents():
     with connect() as conn:
         rows = conn.execute("SELECT document_id, filename, category, file_size, status, chunk_count, uploaded_at, last_indexed_at, error FROM knowledge_documents WHERE status != 'deleted' ORDER BY filename COLLATE NOCASE").fetchall()
     return [dict(row) for row in rows]
 
 
+@app.get('/api/documents')
+def documents(_: dict = Depends(require_doctor)):
+    return list_documents()
+
+
 @app.get('/api/documents/stats')
-def document_stats(x_admin_token: str | None = Header(default=None)):
-    require_admin(x_admin_token)
-    items = documents(x_admin_token)
+def document_stats(_: dict = Depends(require_doctor)):
+    items = list_documents()
     return {
         'total_documents': len(items),
         'indexed_documents': sum(item['status'] == 'indexed' for item in items),
@@ -137,8 +160,7 @@ def document_stats(x_admin_token: str | None = Header(default=None)):
 
 
 @app.post('/api/documents/ingest-folder')
-def ingest_folder(x_admin_token: str | None = Header(default=None)):
-    require_admin(x_admin_token)
+def ingest_folder(_: dict = Depends(require_doctor)):
     return {'results': ingest_directory(KNOWLEDGE_BASE_DIR)}
 
 
@@ -154,8 +176,7 @@ def resolve_document(document_id: str):
 
 
 @app.post('/api/documents/{document_id}/reindex')
-def reindex_document(document_id: str, x_admin_token: str | None = Header(default=None)):
-    require_admin(x_admin_token)
+def reindex_document(document_id: str, _: dict = Depends(require_doctor)):
     row, safe_name, path = resolve_document(document_id)
     if not path.exists():
         raise HTTPException(status_code=404, detail='Document not found.')
@@ -166,20 +187,18 @@ def reindex_document(document_id: str, x_admin_token: str | None = Header(defaul
 
 
 @app.post('/api/documents/{document_id}/retry')
-def retry_document(document_id: str, x_admin_token: str | None = Header(default=None)):
-    return reindex_document(document_id, x_admin_token)
+def retry_document(document_id: str, doctor: dict = Depends(require_doctor)):
+    return reindex_document(document_id, doctor)
 
 
 @app.get('/api/documents/{document_id}/status')
-def document_status(document_id: str, x_admin_token: str | None = Header(default=None)):
-    require_admin(x_admin_token)
+def document_status(document_id: str, _: dict = Depends(require_doctor)):
     row, _, _ = resolve_document(document_id)
     return dict(row)
 
 
 @app.delete('/api/documents/{document_id}')
-def delete_document_endpoint(document_id: str, x_admin_token: str | None = Header(default=None)):
-    require_admin(x_admin_token)
+def delete_document_endpoint(document_id: str, _: dict = Depends(require_doctor)):
     row, safe_name, path = resolve_document(document_id)
     if not path.exists():
         raise HTTPException(status_code=404, detail='Document not found.')
@@ -192,11 +211,10 @@ def delete_document_endpoint(document_id: str, x_admin_token: str | None = Heade
 
 
 @app.get('/api/admin/activity')
-def admin_activity(limit: int = 30, x_admin_token: str | None = Header(default=None)):
-    require_admin(x_admin_token)
+def admin_activity(limit: int = 30, _: dict = Depends(require_doctor)):
     with connect() as conn:
         rows = conn.execute("SELECT event_type, message, filename, created_at FROM activity_events ORDER BY id DESC LIMIT ?", (max(1, min(limit, 100)),)).fetchall()
-    return {'demo_mode': not bool(ADMIN_TOKEN), 'events': [dict(row) for row in rows]}
+    return {'events': [dict(row) for row in rows]}
 
 @app.post('/api/retrieve')
 def retrieve_documents(body: ChatRequest):
@@ -255,29 +273,30 @@ async def chat_stream(body: ChatRequest):
 
 @app.post('/api/appointments')
 def create_appointment(body: AppointmentCreate):
-    if body.pet_type.lower() not in ('dog', 'cat'):
-        raise HTTPException(status_code=400, detail='Pet type must be dog or cat.')
-    booking_id = 'AC-' + uuid.uuid4().hex[:8].upper()
-    with connect() as conn:
-        conn.execute('''INSERT INTO appointments
-        (booking_id, pet_type, pet_name, service, appointment_date, appointment_time, owner_name)
-        VALUES (?, ?, ?, ?, ?, ?, ?)''',
-        (booking_id, body.pet_type.lower(), body.pet_name, body.service,
-         body.appointment_date, body.appointment_time, body.owner_name))
-    return {'booking_id': booking_id, 'message': 'Demo appointment saved.'}
+    result = book_appointment(
+        pet_type=body.pet_type,
+        pet_name=body.pet_name,
+        owner_name=body.owner_name,
+        service=body.service,
+        appointment_date=body.appointment_date,
+        appointment_time=body.appointment_time,
+        confirmed=True,
+    )
+    if not result.get('success'):
+        raise HTTPException(status_code=400, detail=result.get('message', 'Appointment could not be booked.'))
+    return {'booking_id': result['booking_id'], 'message': result['message']}
 
 @app.get('/api/appointments')
-def list_appointments(x_admin_token: str | None = Header(default=None)):
-    require_admin(x_admin_token)
+def list_appointments(_: dict = Depends(require_doctor)):
     with connect() as conn:
         rows = conn.execute('SELECT * FROM appointments ORDER BY id DESC').fetchall()
     return [dict(row) for row in rows]
 
 @app.put('/api/appointments/{booking_id}/cancel')
-def cancel_appointment(booking_id: str, x_admin_token: str | None = Header(default=None)):
-    require_admin(x_admin_token)
+def cancel_appointment(booking_id: str, doctor: dict = Depends(require_doctor)):
     with connect() as conn:
         cur = conn.execute("UPDATE appointments SET status='Cancelled' WHERE booking_id=? AND status='Booked'", (booking_id,))
     if cur.rowcount == 0:
         raise HTTPException(status_code=404, detail='Active booking not found.')
+    record_activity('cancelled', f"{doctor['full_name']} cancelled an appointment", booking_id)
     return {'message': 'Appointment cancelled.'}

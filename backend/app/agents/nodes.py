@@ -3,7 +3,7 @@
 import logging
 import os
 import re
-from datetime import date, datetime
+from datetime import datetime
 from typing import Any
 
 from google import genai
@@ -23,13 +23,6 @@ GENERAL_FALLBACK = (
     "Add GEMINI_API_KEY to backend/.env to enable AI answers. "
     "For urgent symptoms, contact a veterinarian."
 )
-INTENTS = {
-    "BOOK_APPOINTMENT",
-    "CHECK_APPOINTMENT",
-    "CANCEL_APPOINTMENT",
-    "PET_CARE_QUESTION",
-    "GENERAL_CHAT",
-}
 KNOWLEDGE_WORDS = {
     "pet", "dog", "cat", "puppy", "kitten", "feeding", "food", "diet", "symptom",
     "health", "care", "vaccine", "vaccination", "dehydration", "grooming", "nutrition",
@@ -129,23 +122,6 @@ def _booking_fields(message: str) -> dict[str, str | None]:
         "appointment_date": _extract_date(message),
         "appointment_time": _extract_time(message),
     }
-    return {
-        "pet_type": _extract(r"\b(dog|cat)\b", message),
-        "pet_name": _extract(
-            r"(?:pet\s+name|named|called)\s*(?:is|:)?\s*([A-Za-z][A-Za-z0-9 -]{0,39}?)(?=\s+(?:for|owner|service|on|at)\b|[,.;]|$)",
-            message,
-        ),
-        "owner_name": _extract(
-            r"owner(?:'s)?(?:\s+name)?\s*(?:is|:)?\s*([A-Za-z][A-Za-z0-9 -]{0,39}?)(?=\s+(?:for|service|on|at)\b|[,.;]|$)",
-            message,
-        ),
-        "service": _extract(
-            r"(?:service\s*(?:is|:)?|for)\s*([A-Za-z][A-Za-z0-9 -]{0,39}?)(?=\s+(?:owner|on|at)\b|[,.;]|$)",
-            message,
-        ),
-        "appointment_date": _extract(r"\b(\d{4}-\d{2}-\d{2})\b", message),
-        "appointment_time": _extract(r"\b((?:[01]?\d|2[0-3]):[0-5]\d)\b", message),
-    }
 
 
 def _sources(chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -158,6 +134,14 @@ def _sources(chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
         seen.add(source)
         result.append({"filename": source[0], "page_number": source[1]})
     return result
+
+
+def _history_block(state: AgentState) -> str:
+    history = [item for item in state.get("history") or [] if item]
+    if not history:
+        return ""
+    lines = "\n".join(f"- {item}" for item in history)
+    return f"Earlier messages from this user:\n{lines}\n\n"
 
 
 def _call_gemini(prompt: str) -> str:
@@ -207,7 +191,7 @@ def rag_node(state: AgentState) -> AgentState:
         "is insufficient, say that the AnimalCare knowledge base does not contain sufficient "
         "information. Include the supporting source filename and page number. Do not diagnose "
         "emergencies, prescribe medicines or doses, or replace a veterinarian.\n\n"
-        f"Retrieved context:\n{context}\n\nUser question: {state['user_message']}"
+        f"Retrieved context:\n{context}\n\n{_history_block(state)}User question: {state['user_message']}"
     )
     answer = _call_gemini(prompt)
     sources = _sources(chunks)
@@ -233,7 +217,7 @@ def general_node(state: AgentState) -> AgentState:
     prompt = (
         "You are AnimalCare AI for cats and dogs. Answer conversationally and safely. "
         "Do not diagnose emergencies, prescribe medicines or doses, or replace a veterinarian. "
-        f"User: {state['user_message']}"
+        f"{_history_block(state)}User: {state['user_message']}"
     )
     return {
         **state,

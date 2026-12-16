@@ -64,6 +64,17 @@ export interface ChatStreamEvent {
   page?: number;
 }
 
+export interface DoctorProfile {
+  id: number;
+  full_name: string;
+  email: string;
+  phone: string;
+  specialty: string;
+  clinic_name: string;
+  open_time: string;
+  close_time: string;
+}
+
 export interface Appointment {
   booking_id: string;
   pet_type: string;

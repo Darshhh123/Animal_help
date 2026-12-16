@@ -2,7 +2,6 @@
 
 import re
 import uuid
-import os
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -27,9 +26,12 @@ def _parse_time(value: str) -> datetime | None:
 
 
 def _clinic_hours() -> tuple[datetime | None, datetime | None]:
-    opening = os.getenv("CLINIC_OPEN_TIME", "").strip()
-    closing = os.getenv("CLINIC_CLOSE_TIME", "").strip()
-    return _parse_time(opening), _parse_time(closing)
+    from ..doctors import get_clinic_hours
+
+    hours = get_clinic_hours()
+    if not hours:
+        return None, None
+    return _parse_time(hours[0]), _parse_time(hours[1])
 
 
 def _available_alternatives(appointment_date: str, appointment_time: str, opening: datetime, closing: datetime) -> list[str]:
@@ -76,7 +78,7 @@ def check_availability(appointment_date: str, appointment_time: str) -> dict[str
     if parsed_date < date.today():
         return {"success": False, "available": False, "status": "invalid", "message": "The appointment date cannot be in the past."}
     if not opening or not closing:
-        return {"success": False, "available": False, "status": "configuration_required", "message": "Clinic hours are not configured yet. Please configure CLINIC_OPEN_TIME and CLINIC_CLOSE_TIME before booking."}
+        return {"success": False, "available": False, "status": "configuration_required", "message": "Clinic hours are not set yet. A doctor can set opening and closing times in the Doctor Portal."}
     if not opening <= parsed_time <= closing:
         return {"success": False, "available": False, "status": "outside_clinic_hours", "message": f"That time is outside clinic hours ({opening.strftime('%H:%M')}–{closing.strftime('%H:%M')})."}
     with connect() as conn:

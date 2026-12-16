@@ -23,6 +23,22 @@ class ChatResponse(BaseModel):
     tools_used: list[str] = Field(default_factory=list)
 
 
+class DoctorLogin(BaseModel):
+    email: str = Field(min_length=3, max_length=120)
+    password: str = Field(min_length=1, max_length=80)
+
+
+class DoctorProfileUpdate(BaseModel):
+    full_name: str = Field(min_length=2, max_length=80)
+    email: str = Field(min_length=3, max_length=120)
+    phone: str = Field(default="", max_length=30)
+    specialty: str = Field(min_length=2, max_length=80)
+    clinic_name: str = Field(min_length=2, max_length=80)
+    open_time: str = Field(min_length=4, max_length=5)
+    close_time: str = Field(min_length=4, max_length=5)
+    new_password: str | None = Field(default=None, max_length=80)
+
+
 class AppointmentCreate(BaseModel):
     pet_type: str
     pet_name: str
