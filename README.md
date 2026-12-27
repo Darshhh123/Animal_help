@@ -61,9 +61,11 @@ Those routes, the appointment list, and cancellation require a signed-in doctor.
 and closing times are columns on the doctor row in SQLite. Change them from **Doctor Portal →
 Settings**. They are not environment variables.
 
-The top-right **Doctor Portal** switch opens a login screen. The seeded doctor is
-`doctor@animalcare.local` / `AnimalCare1` (Dr. Anika Sharma, AnimalCare Clinic, 09:00–17:00).
-Change the password and hours after signing in. The user chatbot stays available without that login.
+The top-right **Doctor Portal** switch opens a login screen. On a fresh database, set
+`ANIMALCARE_DOCTOR_EMAIL` and `ANIMALCARE_DOCTOR_PASSWORD` in `backend/.env` before the
+first startup to create the initial clinic administrator. Existing doctor records are
+preserved. Change the password and hours after signing in. The user chatbot stays available
+without that login.
 
 ## Agentic chat workflow
 

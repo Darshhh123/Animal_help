@@ -75,6 +75,13 @@ export interface DoctorProfile {
   close_time: string;
 }
 
+export interface UserProfile {
+  id: number;
+  full_name: string;
+  email: string;
+  phone: string;
+}
+
 export interface Appointment {
   booking_id: string;
   pet_type: string;

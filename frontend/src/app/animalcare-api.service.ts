@@ -1,7 +1,7 @@
 import { Injectable } from '@angular/core';
-import { HttpClient, HttpHeaders } from '@angular/common/http';
+import { HttpClient } from '@angular/common/http';
 import { Observable } from 'rxjs';
-import { ActivityEvent, Appointment, ChatResponse, ChatStreamEvent, DoctorProfile, DocumentStats, KnowledgeDocument } from './models';
+import { ActivityEvent, Appointment, ChatResponse, ChatStreamEvent, DoctorProfile, DocumentStats, KnowledgeDocument, UserProfile } from './models';
 import { environment } from '../environments/environment';
 
 @Injectable({ providedIn: 'root' })
@@ -10,25 +10,24 @@ export class AnimalCareApiService {
 
   constructor(private readonly http: HttpClient) {}
 
-  private doctorOptions(): { headers: HttpHeaders } {
-    const token = localStorage.getItem('animalcare_doctor_token');
-    return { headers: token ? new HttpHeaders({ Authorization: `Bearer ${token}` }) : new HttpHeaders() };
-  }
-
-  loginDoctor(email: string, password: string): Observable<{ token: string; doctor: DoctorProfile }> {
-    return this.http.post<{ token: string; doctor: DoctorProfile }>(`${this.apiUrl}/doctor/login`, { email, password });
-  }
-
   doctorMe(): Observable<DoctorProfile> {
-    return this.http.get<DoctorProfile>(`${this.apiUrl}/doctor/me`, this.doctorOptions());
+    return this.http.get<DoctorProfile>(`${this.apiUrl}/doctor/me`);
   }
 
   updateDoctor(profile: Partial<DoctorProfile> & { new_password?: string }): Observable<DoctorProfile> {
-    return this.http.put<DoctorProfile>(`${this.apiUrl}/doctor/me`, profile, this.doctorOptions());
+    return this.http.put<DoctorProfile>(`${this.apiUrl}/doctor/me`, profile);
   }
 
-  logoutDoctor(): Observable<unknown> {
-    return this.http.delete(`${this.apiUrl}/doctor/session`, this.doctorOptions());
+  getUserAppointments(): Observable<Appointment[]> {
+    return this.http.get<Appointment[]>(`${this.apiUrl}/user/appointments`);
+  }
+
+  createUserAppointment(body: Omit<Appointment, 'booking_id' | 'owner_name' | 'status'>): Observable<{ booking_id: string; message: string }> {
+    return this.http.post<{ booking_id: string; message: string }>(`${this.apiUrl}/user/appointments`, body);
+  }
+
+  cancelUserAppointment(bookingId: string): Observable<unknown> {
+    return this.http.put(`${this.apiUrl}/user/appointments/${encodeURIComponent(bookingId)}/cancel`, {});
   }
 
   chat(message: string): Observable<ChatResponse> {
@@ -36,45 +35,45 @@ export class AnimalCareApiService {
   }
 
   getAppointments(): Observable<Appointment[]> {
-    return this.http.get<Appointment[]>(`${this.apiUrl}/appointments`, this.doctorOptions());
+    return this.http.get<Appointment[]>(`${this.apiUrl}/appointments`);
   }
 
   cancelAppointment(bookingId: string): Observable<unknown> {
-    return this.http.put(`${this.apiUrl}/appointments/${encodeURIComponent(bookingId)}/cancel`, {}, this.doctorOptions());
+    return this.http.put(`${this.apiUrl}/appointments/${encodeURIComponent(bookingId)}/cancel`, {});
   }
 
   listDocuments(): Observable<KnowledgeDocument[]> {
-    return this.http.get<KnowledgeDocument[]>(`${this.apiUrl}/documents`, this.doctorOptions());
+    return this.http.get<KnowledgeDocument[]>(`${this.apiUrl}/documents`);
   }
 
   documentStats(): Observable<DocumentStats> {
-    return this.http.get<DocumentStats>(`${this.apiUrl}/documents/stats`, this.doctorOptions());
+    return this.http.get<DocumentStats>(`${this.apiUrl}/documents/stats`);
   }
 
   uploadDocument(file: File): Observable<unknown> {
     const body = new FormData();
     body.append('file', file, file.name);
-    return this.http.post(`${this.apiUrl}/documents/upload`, body, { ...this.doctorOptions(), reportProgress: true, observe: 'events' });
+    return this.http.post(`${this.apiUrl}/documents/upload`, body, { reportProgress: true, observe: 'events' });
   }
 
   retryDocument(filename: string): Observable<unknown> {
-    return this.http.post(`${this.apiUrl}/documents/${encodeURIComponent(filename)}/retry`, {}, this.doctorOptions());
+    return this.http.post(`${this.apiUrl}/documents/${encodeURIComponent(filename)}/retry`, {});
   }
 
   deleteDocument(filename: string): Observable<unknown> {
-    return this.http.delete(`${this.apiUrl}/documents/${encodeURIComponent(filename)}`, this.doctorOptions());
+    return this.http.delete(`${this.apiUrl}/documents/${encodeURIComponent(filename)}`);
   }
 
   reindexDocument(documentId: string): Observable<unknown> {
-    return this.http.post(`${this.apiUrl}/documents/${encodeURIComponent(documentId)}/reindex`, {}, this.doctorOptions());
+    return this.http.post(`${this.apiUrl}/documents/${encodeURIComponent(documentId)}/reindex`, {});
   }
 
   documentStatus(documentId: string): Observable<KnowledgeDocument> {
-    return this.http.get<KnowledgeDocument>(`${this.apiUrl}/documents/${encodeURIComponent(documentId)}/status`, this.doctorOptions());
+    return this.http.get<KnowledgeDocument>(`${this.apiUrl}/documents/${encodeURIComponent(documentId)}/status`);
   }
 
   adminActivity(): Observable<{ events: ActivityEvent[] }> {
-    return this.http.get<{ events: ActivityEvent[] }>(`${this.apiUrl}/admin/activity`, this.doctorOptions());
+    return this.http.get<{ events: ActivityEvent[] }>(`${this.apiUrl}/admin/activity`);
   }
 
   streamChat(message: string, sessionId?: string): Observable<ChatStreamEvent> {

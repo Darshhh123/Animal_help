@@ -2,25 +2,34 @@
 
 import hashlib
 import hmac
+import os
 import secrets
 from datetime import datetime, timedelta, timezone
 
 from .database import connect
 
-DEMO_EMAIL = "doctor@animalcare.local"
-DEMO_PASSWORD = "AnimalCare1"
+import bcrypt
+
 _ROUNDS = 200_000
 
 
 def hash_password(password: str, salt: str | None = None) -> str:
-    salt = salt or secrets.token_hex(16)
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), _ROUNDS).hex()
-    return f"{salt}${digest}"
+    del salt
+    return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
 
 
 def verify_password(password: str, stored: str) -> bool:
-    salt, digest = stored.split("$", 1)
-    check = hash_password(password, salt).split("$", 1)[1]
+    if stored.startswith(("$2a$", "$2b$", "$2y$")):
+        try:
+            return bcrypt.checkpw(password.encode(), stored.encode())
+        except ValueError:
+            return False
+    # Existing PBKDF2 doctor records remain valid after the migration.
+    try:
+        salt, digest = stored.split("$", 1)
+    except ValueError:
+        return False
+    check = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), _ROUNDS).hex()
     return hmac.compare_digest(check, digest)
 
 
@@ -38,6 +47,10 @@ def public_doctor(row) -> dict:
 
 
 def seed_default_doctor() -> None:
+    email = os.getenv("ANIMALCARE_DOCTOR_EMAIL", "").strip().lower()
+    password = os.getenv("ANIMALCARE_DOCTOR_PASSWORD", "")
+    if not email or not password:
+        return
     with connect() as conn:
         existing = conn.execute("SELECT id FROM doctors LIMIT 1").fetchone()
         if existing:
@@ -48,9 +61,9 @@ def seed_default_doctor() -> None:
                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 "Dr. Anika Sharma",
-                DEMO_EMAIL,
+                email,
                 "555-0142",
-                hash_password(DEMO_PASSWORD),
+                hash_password(password),
                 "Veterinarian",
                 "AnimalCare Clinic",
                 "09:00",
@@ -72,6 +85,9 @@ def authenticate(email: str, password: str) -> tuple[dict, str] | None:
         row = conn.execute("SELECT * FROM doctors WHERE lower(email)=lower(?)", (email.strip(),)).fetchone()
     if not row or not verify_password(password, row["password_hash"]):
         return None
+    if not row["password_hash"].startswith(("$2a$", "$2b$", "$2y$")):
+        with connect() as conn:
+            conn.execute("UPDATE doctors SET password_hash=? WHERE id=?", (hash_password(password), row["id"]))
     token = secrets.token_urlsafe(32)
     expires = (datetime.now(timezone.utc) + timedelta(hours=12)).isoformat()
     with connect() as conn:

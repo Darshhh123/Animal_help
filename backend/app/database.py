@@ -3,9 +3,22 @@ import uuid
 from pathlib import Path
 DB_PATH = Path(__file__).resolve().parents[1] / "animalcare.db"
 
+
+class ManagedConnection(sqlite3.Connection):
+    """SQLite connection that closes after ``with connect()`` exits."""
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            return super().__exit__(exc_type, exc_value, traceback)
+        finally:
+            self.close()
+
+
 def connect():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30, factory=ManagedConnection)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=30000")
+    conn.execute("PRAGMA foreign_keys=ON")
     return conn
 
 def init_db():
@@ -61,6 +74,26 @@ def init_db():
             expires_at TEXT NOT NULL,
             FOREIGN KEY (doctor_id) REFERENCES doctors(id)
         )''')
+        conn.execute('''CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            full_name TEXT NOT NULL,
+            email TEXT NOT NULL UNIQUE,
+            phone TEXT NOT NULL DEFAULT '',
+            password_hash TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )''')
+        conn.execute('''CREATE TABLE IF NOT EXISTS user_sessions (
+            token TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            expires_at TEXT NOT NULL,
+            FOREIGN KEY (user_id) REFERENCES users(id)
+        )''')
+        appointment_columns = {row[1] for row in conn.execute('PRAGMA table_info(appointments)').fetchall()}
+        if 'user_id' not in appointment_columns:
+            conn.execute('ALTER TABLE appointments ADD COLUMN user_id INTEGER REFERENCES users(id)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_appointments_user_id ON appointments(user_id)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_user_sessions_user_id ON user_sessions(user_id)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_doctor_sessions_doctor_id ON doctor_sessions(doctor_id)')
     from .doctors import seed_default_doctor
     seed_default_doctor()
 

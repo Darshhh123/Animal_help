@@ -2,15 +2,17 @@ import logging
 import asyncio
 import hashlib
 import json
+import sqlite3
 from contextlib import asynccontextmanager
 from pathlib import Path
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from .database import connect, init_db, record_activity
 from .doctors import authenticate, delete_session, doctor_from_token, update_doctor
-from .schemas import AppointmentCreate, ChatRequest, ChatResponse, DoctorLogin, DoctorProfileUpdate
+from .schemas import AppointmentCreate, ChatRequest, ChatResponse, DoctorLogin, DoctorProfileUpdate, UserLogin, UserRegistration
+from .users import authenticate as authenticate_user, delete_session as delete_user_session, register as register_user, user_from_token
 from .rag.ingestion import ingest_directory, ingest_pdf
 from .rag.monitor import scan_and_ingest, watch_directory
 from .rag.retriever import retrieve
@@ -36,10 +38,27 @@ def require_doctor(authorization: str | None = Header(default=None)) -> dict:
     return doctor
 
 
+def require_user(authorization: str | None = Header(default=None)) -> dict:
+    token = authorization[7:].strip() if authorization and authorization.lower().startswith("bearer ") else ""
+    user = user_from_token(token) if token else None
+    if not user:
+        raise HTTPException(status_code=401, detail="Pet-owner sign-in is required.")
+    return user
+
+
+def bearer_token(authorization: str | None) -> str:
+    return authorization[7:].strip() if authorization and authorization.lower().startswith("bearer ") else ""
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     global watch_task
-    await scan_and_ingest(KNOWLEDGE_BASE_DIR)
+    try:
+        await scan_and_ingest(KNOWLEDGE_BASE_DIR)
+    except sqlite3.OperationalError as error:
+        if "locked" not in str(error).lower():
+            raise
+        logger.warning("Knowledge-base startup scan skipped because SQLite is locked: %s", error)
     watch_task = asyncio.create_task(watch_directory(KNOWLEDGE_BASE_DIR))
     yield
     if watch_task:
@@ -52,12 +71,23 @@ app.add_middleware(CORSMiddleware, allow_origins=['http://localhost:4200'],
                    allow_credentials=True, allow_methods=['*'], allow_headers=['*'])
 init_db()
 
+
+@app.exception_handler(sqlite3.OperationalError)
+async def sqlite_operational_error_handler(_, error: sqlite3.OperationalError):
+    if "locked" in str(error).lower():
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "The SQLite database is busy. Close DB Browser for SQLite or commit its open transaction, then try again."},
+        )
+    return JSONResponse(status_code=500, content={"detail": "A database operation failed."})
+
 @app.get('/api/health')
 def health():
     return {'status': 'ok'}
 
 
 @app.post('/api/doctor/login')
+@app.post('/api/auth/doctor/login')
 def doctor_login(body: DoctorLogin):
     result = authenticate(body.email, body.password)
     if not result:
@@ -66,7 +96,45 @@ def doctor_login(body: DoctorLogin):
     return {'token': token, 'doctor': doctor}
 
 
+@app.post('/api/auth/register')
+@app.post('/api/auth/user/register')
+def user_register(body: UserRegistration):
+    if body.password != body.confirm_password:
+        raise HTTPException(status_code=400, detail='Passwords do not match.')
+    try:
+        user, token = register_user(body.full_name, body.email, body.password, body.phone)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    return {'token': token, 'user': user}
+
+
+@app.post('/api/auth/login')
+@app.post('/api/auth/user/login')
+def user_login(body: UserLogin):
+    result = authenticate_user(body.email, body.password)
+    if not result:
+        raise HTTPException(status_code=401, detail='Email or password is incorrect.')
+    user, token = result
+    return {'token': token, 'user': user}
+
+
+@app.get('/api/auth/me')
+@app.get('/api/auth/user/me')
+def user_me(user: dict = Depends(require_user)):
+    return user
+
+
+@app.delete('/api/auth/session')
+@app.post('/api/auth/user/logout')
+def user_logout(authorization: str | None = Header(default=None)):
+    token = bearer_token(authorization)
+    if token:
+        delete_user_session(token)
+    return {'signed_out': True}
+
+
 @app.get('/api/doctor/me')
+@app.get('/api/auth/doctor/me')
 def doctor_me(doctor: dict = Depends(require_doctor)):
     return doctor
 
@@ -85,10 +153,12 @@ def doctor_update(body: DoctorProfileUpdate, doctor: dict = Depends(require_doct
 
 
 @app.delete('/api/doctor/session')
-def doctor_logout(authorization: str | None = Header(default=None), doctor: dict = Depends(require_doctor)):
-    if authorization and authorization.lower().startswith('bearer '):
-        delete_session(authorization[7:].strip())
-    return {'signed_out': True, 'doctor': doctor['full_name']}
+@app.post('/api/auth/doctor/logout')
+def doctor_logout(authorization: str | None = Header(default=None)):
+    token = bearer_token(authorization)
+    if token:
+        delete_session(token)
+    return {'signed_out': True}
 
 
 @app.post('/api/documents/upload')
@@ -285,6 +355,40 @@ def create_appointment(body: AppointmentCreate):
     if not result.get('success'):
         raise HTTPException(status_code=400, detail=result.get('message', 'Appointment could not be booked.'))
     return {'booking_id': result['booking_id'], 'message': result['message']}
+
+
+@app.post('/api/user/appointments')
+def create_user_appointment(body: AppointmentCreate, user: dict = Depends(require_user)):
+    result = book_appointment(
+        pet_type=body.pet_type,
+        pet_name=body.pet_name,
+        owner_name=user['full_name'],
+        service=body.service,
+        appointment_date=body.appointment_date,
+        appointment_time=body.appointment_time,
+        confirmed=True,
+        user_id=user['id'],
+    )
+    if not result.get('success'):
+        raise HTTPException(status_code=400, detail=result.get('message', 'Appointment could not be booked.'))
+    return {'booking_id': result['booking_id'], 'message': result['message']}
+
+
+@app.get('/api/user/appointments')
+def list_user_appointments(user: dict = Depends(require_user)):
+    with connect() as conn:
+        rows = conn.execute('SELECT * FROM appointments WHERE user_id=? ORDER BY appointment_date, appointment_time', (user['id'],)).fetchall()
+    return [dict(row) for row in rows]
+
+
+@app.put('/api/user/appointments/{booking_id}/cancel')
+def cancel_user_appointment(booking_id: str, user: dict = Depends(require_user)):
+    with connect() as conn:
+        cur = conn.execute("UPDATE appointments SET status='Cancelled' WHERE booking_id=? AND user_id=? AND status='Booked'", (booking_id, user['id']))
+    if cur.rowcount == 0:
+        raise HTTPException(status_code=404, detail='Active booking not found.')
+    record_activity('cancelled', f"{user['full_name']} cancelled an appointment", booking_id)
+    return {'message': 'Appointment cancelled.'}
 
 @app.get('/api/appointments')
 def list_appointments(_: dict = Depends(require_doctor)):

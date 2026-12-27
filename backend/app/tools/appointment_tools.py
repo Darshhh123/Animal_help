@@ -113,6 +113,7 @@ def book_appointment(
     appointment_date: str,
     appointment_time: str,
     confirmed: bool = False,
+    user_id: int | None = None,
 ) -> dict[str, Any]:
     """Book only a confirmed, validated, currently unused appointment slot."""
     values = {
@@ -137,8 +138,8 @@ def book_appointment(
         conn.execute(
             """INSERT INTO appointments
                (booking_id, pet_type, pet_name, service, appointment_date,
-                appointment_time, owner_name)
-               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                appointment_time, owner_name, user_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 booking_id,
                 values["pet_type"],
@@ -147,6 +148,7 @@ def book_appointment(
                 values["appointment_date"],
                 values["appointment_time"],
                 values["owner_name"],
+                user_id,
             ),
         )
     return {
